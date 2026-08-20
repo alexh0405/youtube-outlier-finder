@@ -5,6 +5,7 @@ Paginates up to 3 pages (50 results each) and fetches stats in batches of 50.
 """
 import argparse
 import json
+import os
 import ssl
 import sys
 import time
@@ -15,6 +16,26 @@ from datetime import datetime, timezone, timedelta
 MAX_RETRIES = 3
 RETRY_BACKOFF = [2, 4, 8]  # seconds between retries
 
+# Kein Default-Key hinterlegt -- oeffentliches Repo. Eigenen Key per --api-key oder
+# Env YOUTUBE_API_KEY / YOUTUBE_API_KEYS (kommasepariert, fuer Auto-Rotation) setzen.
+DEFAULT_API_KEYS = []
+
+# Laufzeit-Key-Pool (wird in main() aus Args/Env/Default befuellt) + aktueller Index.
+_API_KEYS = []
+_KEY_INDEX = 0
+
+
+def get_api_keys(cli_key=None):
+    """Key-Pool ermitteln: --api-key > Env YOUTUBE_API_KEYS/KEY > fest hinterlegte Liste."""
+    if cli_key:
+        return [cli_key]
+    env = os.environ.get("YOUTUBE_API_KEYS") or os.environ.get("YOUTUBE_API_KEY")
+    if env:
+        keys = [k.strip() for k in env.split(",") if k.strip()]
+        if keys:
+            return keys
+    return list(DEFAULT_API_KEYS)
+
 
 def _make_ssl_context():
     """Return an unverified SSL context (workaround for macOS missing certs)."""
@@ -24,11 +45,25 @@ def _make_ssl_context():
     return ctx
 
 
+def _rotate_key():
+    """Naechsten Key im Pool aktivieren. True, wenn noch ein ungenutzter Key uebrig ist."""
+    global _KEY_INDEX
+    if _KEY_INDEX + 1 < len(_API_KEYS):
+        _KEY_INDEX += 1
+        print(f"  → Key-Rotation: wechsle auf Key #{_KEY_INDEX+1}/{len(_API_KEYS)}", file=sys.stderr)
+        return True
+    return False
+
+
 def youtube_get(url, params):
-    full_url = url + "?" + urllib.parse.urlencode(params)
+    """GET mit Retry (5xx/Netz) UND Key-Rotation bei Quota-/Rate-Fehlern (403/429)."""
     last_error = None
 
     for attempt in range(MAX_RETRIES):
+        # Immer den aktuell aktiven Key einsetzen (kann durch Rotation wechseln).
+        if _API_KEYS:
+            params["key"] = _API_KEYS[_KEY_INDEX]
+        full_url = url + "?" + urllib.parse.urlencode(params)
         try:
             with urllib.request.urlopen(full_url, timeout=20, context=_make_ssl_context()) as resp:
                 return json.loads(resp.read().decode())
@@ -38,10 +73,19 @@ def youtube_get(url, params):
                 err = json.loads(body)
                 msg = err.get("error", {}).get("message", body)
                 code = err.get("error", {}).get("code", e.code)
+                reason = (err.get("error", {}).get("errors", [{}]) or [{}])[0].get("reason", "")
             except Exception:
                 msg = body
                 code = e.code
-            # 4xx errors are permanent — no retry
+                reason = ""
+            # Quota/Rate-Limit → Key rotieren und sofort erneut versuchen (kein Attempt-Verbrauch).
+            is_quota = e.code == 429 or (e.code == 403 and reason in (
+                "quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded",
+                "userRateLimitExceeded", "servingLimitExceeded"))
+            if is_quota and _rotate_key():
+                print(f"  Quota/Rate auf Key erschoepft ({reason or code}) — rotiere.", file=sys.stderr)
+                continue
+            # Andere 4xx-Fehler sind permanent — kein Retry.
             if 400 <= e.code < 500:
                 print(f"YouTube API Fehler {code}: {msg}", file=sys.stderr)
                 sys.exit(1)
@@ -62,7 +106,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--query", required=True)
     parser.add_argument("--days", type=int, default=90)
-    parser.add_argument("--api-key", required=True)
+    parser.add_argument("--api-key", default=None,
+                        help="YouTube Data API v3 Key. Ohne Angabe wird YOUTUBE_API_KEY / "
+                             "YOUTUBE_API_KEYS (kommasepariert) aus der Umgebung genutzt.")
     parser.add_argument("--output", required=True)
     parser.add_argument(
         "--order",
@@ -81,6 +127,15 @@ def main():
     )
     args = parser.parse_args()
 
+    # Key-Pool aufbauen (fest hinterlegte Keys mit Rotation, sofern kein Override).
+    global _API_KEYS, _KEY_INDEX
+    _API_KEYS = get_api_keys(args.api_key)
+    _KEY_INDEX = 0
+    if not _API_KEYS:
+        print("Keine API-Keys verfuegbar.", file=sys.stderr)
+        sys.exit(1)
+    print(f"API-Key-Pool: {len(_API_KEYS)} Key(s) mit Auto-Rotation.", file=sys.stderr)
+
     published_after = (
         datetime.now(timezone.utc) - timedelta(days=args.days)
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -98,7 +153,6 @@ def main():
             "type": "video",
             "maxResults": 50,
             "publishedAfter": published_after,
-            "key": args.api_key,
         }
         if page_token:
             params["pageToken"] = page_token
@@ -154,7 +208,6 @@ def main():
         params = {
             "part": "statistics,snippet,contentDetails",
             "id": ",".join(batch),
-            "key": args.api_key,
         }
         data = youtube_get("https://www.googleapis.com/youtube/v3/videos", params)
         for video in data.get("items", []):

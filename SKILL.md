@@ -82,7 +82,7 @@ EOF
 **Method A — YouTube Data API:**
 
 ```bash
-python3 "/Users/alexanderhellwig/Claude Code/.claude/skills/youtube-outlier/scripts/fetch_youtube.py" \
+python3 ".claude/skills/youtube-outlier/scripts/fetch_youtube.py" \
   --query "KEYWORD" \
   --days DAYS \
   --api-key "$YOUTUBE_API_KEY" \
@@ -93,7 +93,7 @@ python3 "/Users/alexanderhellwig/Claude Code/.claude/skills/youtube-outlier/scri
 **Method B — yt-dlp** (fallback):
 
 ```bash
-python3 "/Users/alexanderhellwig/Claude Code/.claude/skills/youtube-outlier/scripts/fetch_youtube_ytdlp.py" \
+python3 ".claude/skills/youtube-outlier/scripts/fetch_youtube_ytdlp.py" \
   --query "KEYWORD" \
   --days DAYS \
   --count 50 \
@@ -106,7 +106,7 @@ If Method A fails, fall back to Method B without asking.
 ### Compute outliers
 
 ```bash
-python3 "/Users/alexanderhellwig/Claude Code/.claude/skills/youtube-outlier/scripts/analyze_outliers.py" \
+python3 ".claude/skills/youtube-outlier/scripts/analyze_outliers.py" \
   --input /tmp/youtube_raw.json \
   --multiplier MULTIPLIER \
   --top TOP \
@@ -125,9 +125,9 @@ suggests alongside them, and runs outlier analysis on the combined dataset.
 **Run the full pipeline in one command:**
 
 ```bash
-python3 "/Users/alexanderhellwig/Claude Code/.claude/skills/youtube-outlier/scripts/research_pipeline.py" \
+python3 ".claude/skills/youtube-outlier/scripts/research_pipeline.py" \
   --keyword "KEYWORD" \
-  --client-dir "/Users/alexanderhellwig/Claude Code/research/clients/CLIENT_SLUG" \
+  --client-dir "research/clients/CLIENT_SLUG" \
   --api-key "$YOUTUBE_API_KEY" \
   --days DAYS \
   --multiplier MULTIPLIER \

@@ -32,6 +32,39 @@ from datetime import datetime, timezone, timedelta
 MAX_RETRIES = 3
 RETRY_BACKOFF = [2, 4, 8]
 
+# Kein Default-Key hinterlegt -- oeffentliches Repo. Eigenen Key per --api-key oder
+# Env YOUTUBE_API_KEY / YOUTUBE_API_KEYS (kommasepariert, fuer Auto-Rotation) setzen.
+DEFAULT_API_KEYS = []
+
+_API_KEYS = []
+_KEY_INDEX = 0
+
+
+def init_api_keys(cli_key=None):
+    """Key-Pool setzen: --api-key > Env YOUTUBE_API_KEYS/KEY > feste Liste."""
+    global _API_KEYS, _KEY_INDEX
+    _KEY_INDEX = 0
+    if cli_key:
+        _API_KEYS = [cli_key]
+        return
+    env = os.environ.get("YOUTUBE_API_KEYS") or os.environ.get("YOUTUBE_API_KEY")
+    if env:
+        keys = [k.strip() for k in env.split(",") if k.strip()]
+        if keys:
+            _API_KEYS = keys
+            return
+    _API_KEYS = list(DEFAULT_API_KEYS)
+
+
+def _rotate_key():
+    """Naechsten Key aktivieren. True, wenn noch einer uebrig war."""
+    global _KEY_INDEX
+    if _KEY_INDEX + 1 < len(_API_KEYS):
+        _KEY_INDEX += 1
+        print(f"    → Key-Rotation: Key #{_KEY_INDEX+1}/{len(_API_KEYS)}", file=sys.stderr)
+        return True
+    return False
+
 
 def _ssl_ctx():
     ctx = ssl.create_default_context()
@@ -46,16 +79,25 @@ class QuotaExhausted(Exception):
 
 
 def yt_get(url, params):
-    full_url = url + "?" + urllib.parse.urlencode(params)
     last_error = None
     for attempt in range(MAX_RETRIES):
+        # Aktiven Key aus dem Pool einsetzen (rotiert bei Quota).
+        if _API_KEYS:
+            params["key"] = _API_KEYS[_KEY_INDEX]
+        full_url = url + "?" + urllib.parse.urlencode(params)
         try:
             with urllib.request.urlopen(full_url, timeout=20, context=_ssl_ctx()) as resp:
                 return json.loads(resp.read().decode())
         except urllib.error.HTTPError as e:
             body = e.read().decode()
-            if e.code == 403 and "quota" in body.lower():
-                raise QuotaExhausted("API-Quota erschoepft")
+            is_quota = e.code == 429 or (e.code == 403 and (
+                "quota" in body.lower() or "ratelimit" in body.lower()
+                or "userratelimit" in body.lower()))
+            if is_quota:
+                # Erst rotieren; nur wenn ALLE Keys erschoepft → QuotaExhausted.
+                if _rotate_key():
+                    continue
+                raise QuotaExhausted("Alle API-Keys erschoepft")
             if 400 <= e.code < 500:
                 print(f"    API Fehler {e.code}: {body[:150]}", file=sys.stderr)
                 return None
@@ -503,8 +545,14 @@ def step_outlier_analysis(all_videos, multiplier=1.5):
 def main():
     parser = argparse.ArgumentParser(description="Full YouTube research pipeline for a client")
     parser.add_argument("--keyword", required=True)
-    parser.add_argument("--client-dir", required=True, help="Path to client folder (e.g. research/clients/sascha-hoffmann)")
-    parser.add_argument("--api-key", required=True)
+    parser.add_argument(
+        "--client-dir",
+        required=True,
+        help="Path to client folder (e.g. research/clients/sascha-hoffmann)",
+    )
+    parser.add_argument("--api-key", default=None,
+                        help="YouTube Data API v3 Key. Ohne Angabe wird YOUTUBE_API_KEY / "
+                             "YOUTUBE_API_KEYS (kommasepariert) aus der Umgebung genutzt.")
     parser.add_argument("--days", type=int, default=90)
     parser.add_argument("--multiplier", type=float, default=1.5)
     parser.add_argument("--top-per-channel", type=int, default=3)
@@ -512,6 +560,10 @@ def main():
     parser.add_argument("--max-seeds", type=int, default=3, help="How many top videos to use as seed for related search (each = 100 quota units)")
     parser.add_argument("--output-dir", help="Override output directory (default: client-dir/reports)")
     args = parser.parse_args()
+
+    # Key-Pool aufbauen (feste Keys + Rotation, sofern kein Override).
+    init_api_keys(args.api_key)
+    print(f"API-Key-Pool: {len(_API_KEYS)} Key(s) mit Auto-Rotation.", file=sys.stderr)
 
     # Load channels
     channels_file = os.path.join(args.client_dir, "reference-channels", "channels.json")
